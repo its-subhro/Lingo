@@ -1,0 +1,171 @@
+:root {
+  --bg: #121212;
+  --fg: #f2f2f2;
+  --accent: #e7a672;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family:
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+}
+
+/* Video stage: mobile = full-bleed remote background + small local PiP;
+   desktop = side-by-side tiles. "solo" (no peer yet) makes the local video
+   fill the stage on its own in both layouts. */
+.video-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #1a1a1a;
+}
+
+.video-remote {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.video-local {
+  position: absolute;
+  top: 0.75rem;
+  right: 0.75rem;
+  width: 6rem;
+  height: 8.5rem;
+  border: 2px solid rgba(255, 255, 255, 0.15);
+  border-radius: 10px;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.video-stage.solo .video-local {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: none;
+  border-radius: 0;
+}
+
+@media (min-width: 768px) {
+  .video-stage {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1rem;
+    background: transparent;
+  }
+
+  .video-stage.solo {
+    grid-template-columns: 1fr;
+  }
+
+  .video-remote,
+  .video-local {
+    /* relative (not static) so the tile stays a positioning context for its
+       label, while still flowing as a normal grid item */
+    position: relative;
+    inset: auto;
+    width: 100%;
+    height: 100%;
+    border: none;
+    border-radius: 12px;
+  }
+}
+
+/* Status bar: toggle wraps to its own row on mobile, sits inline on desktop. */
+.status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.status-bar-info {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.85rem;
+  opacity: 0.85;
+  flex-wrap: wrap;
+}
+
+.status-bar-toggle {
+  width: 100%;
+}
+
+@media (min-width: 768px) {
+  .status-bar-toggle {
+    width: auto;
+    margin-left: auto;
+  }
+}
+
+/* Caption card: floats near the bottom on mobile, wider and centered on desktop. */
+.caption-card {
+  align-self: center;
+  width: 100%;
+}
+
+@media (min-width: 768px) {
+  .caption-card {
+    max-width: 640px;
+  }
+}
+
+.control-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Chat: full-screen overlay on mobile, a fixed side panel on desktop. */
+.chat-panel {
+  position: fixed;
+  inset: 0;
+  background: #161616;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+}
+
+@media (min-width: 768px) {
+  .chat-panel {
+    inset: auto;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 380px;
+    border-left: 1px solid #2a2a2a;
+  }
+}
+
+/* Screen share is desktop-only. */
+.screen-share-button {
+  display: none;
+}
+
+@media (min-width: 768px) {
+  .screen-share-button {
+    display: flex;
+  }
+}

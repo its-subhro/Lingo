@@ -1,0 +1,486 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { VideoTile } from "@/components/VideoTile";
+import { CallControls } from "@/components/CallControls";
+import { StatusBar } from "@/components/StatusBar";
+import { CaptionCard } from "@/components/CaptionCard";
+import { ErrorBanner } from "@/components/ErrorBanner";
+import { LanguageSetupModal, type LanguagePrefs } from "@/components/LanguageSetupModal";
+import { ChatPanel, type ChatMessage } from "@/components/ChatPanel";
+import { getSocket, disconnectSocket } from "@/lib/socket";
+import { createPeerConnection, ROOM_ID } from "@/lib/webrtc";
+import { startAudioCapture, type AudioCapture } from "@/lib/audioCapture";
+
+interface JoinedRoomEvent {
+  roomSize: number;
+  peerLanguage: LanguagePrefs | null;
+}
+
+interface PeerTranscriptEvent {
+  original: string;
+  translated: string;
+}
+
+interface PipelineErrorEvent {
+  message: string;
+}
+
+interface ChatMessageEvent {
+  original: string;
+  translated: string;
+}
+
+type CallStatus =
+  | "requesting-media"
+  | "media-denied"
+  | "waiting-for-peer"
+  | "connecting"
+  | "connected"
+  | "room-full";
+
+const PIPELINE_ERROR_DISPLAY_MS = 6000;
+
+export default function CallPage() {
+  const router = useRouter();
+  const [status, setStatus] = useState<CallStatus>("requesting-media");
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [micOn, setMicOn] = useState(true);
+  const [cameraOn, setCameraOn] = useState(false);
+  const [screenShareOn, setScreenShareOn] = useState(false);
+  const [showCaptions, setShowCaptions] = useState(true);
+  const [showTranslation, setShowTranslation] = useState(true);
+  const [showLanguageModal, setShowLanguageModal] = useState(false);
+  const [peerSpokenAtJoin, setPeerSpokenAtJoin] = useState<string | null>(null);
+  const [myLanguage, setMyLanguage] = useState<LanguagePrefs | null>(null);
+  const [peerCaption, setPeerCaption] = useState<PeerTranscriptEvent | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [connectionBanner, setConnectionBanner] = useState<string | null>(null);
+  const [pipelineBanner, setPipelineBanner] = useState<string | null>(null);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [hasUnreadChat, setHasUnreadChat] = useState(false);
+
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const pendingIceCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const audioCaptureRef = useRef<AudioCapture | null>(null);
+  const connectedAtRef = useRef<number | null>(null);
+  const pipelineBannerTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatOpenRef = useRef(false);
+
+  useEffect(() => {
+    chatOpenRef.current = chatOpen;
+    if (chatOpen) setHasUnreadChat(false);
+  }, [chatOpen]);
+
+  const showPipelineError = useCallback((message: string) => {
+    setPipelineBanner(message);
+    if (pipelineBannerTimeoutRef.current) clearTimeout(pipelineBannerTimeoutRef.current);
+    pipelineBannerTimeoutRef.current = setTimeout(
+      () => setPipelineBanner(null),
+      PIPELINE_ERROR_DISPLAY_MS,
+    );
+  }, []);
+
+  const ensurePeerConnection = useCallback(() => {
+    if (pcRef.current) return pcRef.current;
+
+    const pc = createPeerConnection();
+    const socket = getSocket();
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        socket.emit("ice-candidate", { roomId: ROOM_ID, data: event.candidate });
+      }
+    };
+
+    pc.ontrack = (event) => {
+      setRemoteStream(event.streams[0] ?? null);
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "connected") {
+        setStatus("connected");
+        setConnectionBanner(null);
+        if (connectedAtRef.current === null) connectedAtRef.current = Date.now();
+      } else if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
+        setConnectionBanner("Connection interrupted — trying to reconnect…");
+      }
+    };
+
+    localStreamRef.current
+      ?.getTracks()
+      .forEach((track) => pc.addTrack(track, localStreamRef.current!));
+
+    pcRef.current = pc;
+    return pc;
+  }, []);
+
+  // Creates and sends a fresh offer over the existing connection. Used both
+  // for the initial handshake and whenever local tracks change later (e.g.
+  // the camera or screen-share is switched on/off), since adding/removing a
+  // track requires renegotiating.
+  const renegotiate = useCallback(async () => {
+    const pc = pcRef.current;
+    if (!pc || pc.signalingState !== "stable") return;
+    const socket = getSocket();
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    socket.emit("offer", { roomId: ROOM_ID, data: offer });
+  }, []);
+
+  // Swaps whatever video track is currently being sent (camera or screen
+  // share) for a different one, or removes it entirely (pass null). Shared by
+  // the camera toggle and screen-share toggle so both go through the same,
+  // already-proven add/remove-and-renegotiate path.
+  const setVideoTrack = useCallback(
+    async (newTrack: MediaStreamTrack | null) => {
+      const stream = localStreamRef.current;
+      if (!stream) return;
+      const pc = pcRef.current;
+
+      const existingTrack = stream.getVideoTracks()[0];
+      const sender = pc?.getSenders().find((s) => s.track?.kind === "video");
+
+      if (existingTrack) {
+        existingTrack.stop();
+        stream.removeTrack(existingTrack);
+      }
+      if (sender) pc?.removeTrack(sender);
+
+      if (newTrack) {
+        stream.addTrack(newTrack);
+        pc?.addTrack(newTrack, stream);
+      }
+
+      await renegotiate();
+    },
+    [renegotiate],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function flushPendingIceCandidates(pc: RTCPeerConnection) {
+      const queued = pendingIceCandidatesRef.current;
+      pendingIceCandidatesRef.current = [];
+      for (const candidate of queued) {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      }
+    }
+
+    async function init() {
+      let stream: MediaStream;
+      try {
+        // Camera starts off — this is an audio call by default. The video
+        // track is only requested when the user enables the camera toggle.
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: false,
+          audio: true,
+        });
+      } catch {
+        if (!cancelled) setStatus("media-denied");
+        return;
+      }
+      if (cancelled) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      localStreamRef.current = stream;
+      setLocalStream(stream);
+      setStatus("waiting-for-peer");
+
+      const socket = getSocket();
+      socket.connect();
+
+      socket.on("connect", () => setConnectionBanner(null));
+      socket.on("disconnect", () =>
+        setConnectionBanner("Lost connection to server — trying to reconnect…"),
+      );
+      socket.on("connect_error", () =>
+        setConnectionBanner("Lost connection to server — trying to reconnect…"),
+      );
+
+      socket.on("pipeline-error", ({ message }: PipelineErrorEvent) => showPipelineError(message));
+
+      // Transcription runs off your own mic independent of the WebRTC call
+      // connection — no need to wait for a peer to join.
+      socket.emit("start-transcription");
+      const capture = await startAudioCapture(stream, (pcm) => {
+        socket.emit("audio-chunk", pcm);
+      });
+      if (cancelled) {
+        capture.stop();
+      } else {
+        audioCaptureRef.current = capture;
+      }
+
+      socket.on("room-full", () => setStatus("room-full"));
+
+      socket.on("joined-room", ({ peerLanguage }: JoinedRoomEvent) => {
+        setPeerSpokenAtJoin(peerLanguage?.spoken ?? null);
+        setShowLanguageModal(true);
+      });
+
+      socket.on("peer-transcript", (event: PeerTranscriptEvent) => setPeerCaption(event));
+
+      socket.on("chat-message", ({ original, translated }: ChatMessageEvent) => {
+        setChatMessages((msgs) => [
+          ...msgs,
+          { id: crypto.randomUUID(), own: false, original, translated },
+        ]);
+        if (!chatOpenRef.current) setHasUnreadChat(true);
+      });
+
+      socket.on("peer-joined", async () => {
+        setStatus("connecting");
+        ensurePeerConnection();
+        await renegotiate();
+      });
+
+      socket.on("offer", async (offer: RTCSessionDescriptionInit) => {
+        const pc = ensurePeerConnection();
+        // Renegotiation offers (e.g. from a camera toggle) fire this same
+        // event on an already-connected call — only show "connecting" for
+        // the genuine initial handshake.
+        if (pc.connectionState !== "connected") setStatus("connecting");
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+        await flushPendingIceCandidates(pc);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        socket.emit("answer", { roomId: ROOM_ID, data: answer });
+      });
+
+      socket.on("answer", async (answer: RTCSessionDescriptionInit) => {
+        const pc = ensurePeerConnection();
+        await pc.setRemoteDescription(new RTCSessionDescription(answer));
+        await flushPendingIceCandidates(pc);
+      });
+
+      socket.on("ice-candidate", async (candidate: RTCIceCandidateInit) => {
+        const pc = pcRef.current;
+        if (pc?.remoteDescription) {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        } else {
+          pendingIceCandidatesRef.current.push(candidate);
+        }
+      });
+
+      socket.on("peer-left", () => {
+        setRemoteStream(null);
+        setPeerCaption(null);
+        setStatus("waiting-for-peer");
+        pcRef.current?.close();
+        pcRef.current = null;
+      });
+
+      socket.emit("join-room", { roomId: ROOM_ID });
+    }
+
+    init();
+
+    const timer = setInterval(() => {
+      if (connectedAtRef.current !== null) {
+        setElapsedSeconds(Math.floor((Date.now() - connectedAtRef.current) / 1000));
+      }
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      if (pipelineBannerTimeoutRef.current) clearTimeout(pipelineBannerTimeoutRef.current);
+      const socket = getSocket();
+      socket.off("connect");
+      socket.off("disconnect");
+      socket.off("connect_error");
+      socket.off("pipeline-error");
+      socket.off("room-full");
+      socket.off("peer-joined");
+      socket.off("offer");
+      socket.off("answer");
+      socket.off("ice-candidate");
+      socket.off("peer-left");
+      socket.off("joined-room");
+      socket.off("peer-transcript");
+      socket.off("chat-message");
+      pcRef.current?.close();
+      pcRef.current = null;
+      audioCaptureRef.current?.stop();
+      audioCaptureRef.current = null;
+      localStreamRef.current?.getTracks().forEach((t) => t.stop());
+      disconnectSocket();
+    };
+  }, [ensurePeerConnection, renegotiate, showPipelineError]);
+
+  const toggleMic = () => {
+    localStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = !t.enabled;
+    });
+    setMicOn((on) => !on);
+  };
+
+  const toggleCamera = async () => {
+    if (cameraOn) {
+      await setVideoTrack(null);
+      setCameraOn(false);
+      return;
+    }
+
+    try {
+      const camStream = await navigator.mediaDevices.getUserMedia({ video: true });
+      await setVideoTrack(camStream.getVideoTracks()[0]);
+      setCameraOn(true);
+      setScreenShareOn(false);
+    } catch {
+      // Camera permission denied or unavailable — stay in audio-only mode.
+    }
+  };
+
+  const toggleScreenShare = async () => {
+    if (screenShareOn) {
+      await setVideoTrack(null);
+      setScreenShareOn(false);
+      return;
+    }
+
+    try {
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      const screenTrack = displayStream.getVideoTracks()[0];
+      // Fires when the user stops sharing via the browser's own UI, not ours.
+      screenTrack.onended = () => {
+        void setVideoTrack(null);
+        setScreenShareOn(false);
+      };
+      await setVideoTrack(screenTrack);
+      setScreenShareOn(true);
+      setCameraOn(false);
+    } catch {
+      // Screen-share permission denied or cancelled — stay as-is.
+    }
+  };
+
+  const handleSendMessage = (text: string) => {
+    setChatMessages((msgs) => [...msgs, { id: crypto.randomUUID(), own: true, original: text }]);
+    getSocket().emit("chat-message", { text });
+  };
+
+  const handleLanguageSubmit = (prefs: LanguagePrefs) => {
+    setMyLanguage(prefs);
+    setShowLanguageModal(false);
+    getSocket().emit("set-language", prefs);
+  };
+
+  const endCall = () => router.push("/");
+
+  if (status === "media-denied") {
+    return (
+      <CenteredMessage>
+        Microphone access is required for the call. Please allow permissions
+        and reload the page.
+      </CenteredMessage>
+    );
+  }
+
+  if (status === "room-full") {
+    return <CenteredMessage>This call already has two people in it.</CenteredMessage>;
+  }
+
+  const statusText =
+    status === "requesting-media"
+      ? "Requesting microphone…"
+      : status === "waiting-for-peer"
+        ? "Waiting for the other person to join…"
+        : status === "connecting"
+          ? "Connecting…"
+          : "Connected";
+
+  const isSolo = !remoteStream;
+
+  return (
+    <main
+      style={{
+        height: "100vh",
+        display: "flex",
+        flexDirection: "column",
+        padding: "1rem",
+        gap: "0.75rem",
+      }}
+    >
+      <StatusBar
+        statusText={statusText}
+        elapsedSeconds={elapsedSeconds}
+        myLanguage={myLanguage}
+        showTranslation={showTranslation}
+        onToggleTranslation={() => setShowTranslation((v) => !v)}
+      />
+
+      {connectionBanner ? (
+        <ErrorBanner message={connectionBanner} />
+      ) : (
+        pipelineBanner && <ErrorBanner message={pipelineBanner} />
+      )}
+
+      <div className={`video-stage${isSolo ? " solo" : ""}`}>
+        {remoteStream && <VideoTile stream={remoteStream} label="Peer" className="video-remote" />}
+        <VideoTile stream={localStream} muted label="You" className="video-local" />
+      </div>
+
+      {peerCaption && (
+        <CaptionCard
+          original={peerCaption.original}
+          translated={peerCaption.translated}
+          showCaptions={showCaptions}
+          showTranslation={showTranslation}
+        />
+      )}
+
+      <CallControls
+        micOn={micOn}
+        cameraOn={cameraOn}
+        captionsOn={showCaptions}
+        screenShareOn={screenShareOn}
+        chatOpen={chatOpen}
+        hasUnreadChat={hasUnreadChat}
+        onToggleMic={toggleMic}
+        onToggleCamera={toggleCamera}
+        onToggleCaptions={() => setShowCaptions((v) => !v)}
+        onToggleScreenShare={toggleScreenShare}
+        onToggleChat={() => setChatOpen((v) => !v)}
+        onEndCall={endCall}
+      />
+
+      {showLanguageModal && (
+        <LanguageSetupModal peerSpokenLanguage={peerSpokenAtJoin} onSubmit={handleLanguageSubmit} />
+      )}
+
+      {chatOpen && (
+        <ChatPanel
+          messages={chatMessages}
+          onSend={handleSendMessage}
+          onClose={() => setChatOpen(false)}
+        />
+      )}
+    </main>
+  );
+}
+
+function CenteredMessage({ children }: { children: React.ReactNode }) {
+  return (
+    <main
+      style={{
+        height: "100vh",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: "2rem",
+        textAlign: "center",
+      }}
+    >
+      {children}
+    </main>
+  );
+}
