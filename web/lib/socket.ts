@@ -1,7 +1,6 @@
 import { io, type Socket } from "socket.io-client";
 
-const SIGNALING_URL =
-  process.env.SIGNALING_URL ?? "http://localhost:4000";
+const SIGNALING_URL = process.env.SIGNALING_URL ?? "http://localhost:4000";
 
 let socket: Socket | null = null;
 
