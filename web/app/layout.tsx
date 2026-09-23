@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import "./globals.css";
 
+// small change
+
 export const metadata: Metadata = {
   title: "Lingo",
   description: "Live speech-translation video calls",
