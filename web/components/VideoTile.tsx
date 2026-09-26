@@ -42,8 +42,6 @@ export function VideoTile({
           width: "100%",
           height: "100%",
           objectFit: "cover",
-          background: "#1a1a1a",
-          borderRadius: "12px",
           visibility: showVideo ? "visible" : "hidden",
         }}
       />
