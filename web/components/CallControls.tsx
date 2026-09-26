@@ -4,13 +4,11 @@ interface CallControlsProps {
   micOn: boolean;
   cameraOn: boolean;
   captionsOn: boolean;
-  screenShareOn: boolean;
   chatOpen: boolean;
   hasUnreadChat: boolean;
   onToggleMic: () => void;
   onToggleCamera: () => void;
   onToggleCaptions: () => void;
-  onToggleScreenShare: () => void;
   onToggleChat: () => void;
   onEndCall: () => void;
 }
@@ -27,13 +25,11 @@ export function CallControls({
   micOn,
   cameraOn,
   captionsOn,
-  screenShareOn,
   chatOpen,
   hasUnreadChat,
   onToggleMic,
   onToggleCamera,
   onToggleCaptions,
-  onToggleScreenShare,
   onToggleChat,
   onEndCall,
 }: CallControlsProps) {
@@ -75,14 +71,6 @@ export function CallControls({
         aria-label={cameraOn ? "Turn camera off" : "Turn camera on"}
       >
         <Icon name={cameraOn ? "videocam" : "videocam_off"} />
-      </button>
-      <button
-        onClick={onToggleScreenShare}
-        style={screenShareOn ? activeStyle : neutralStyle}
-        className="control-button screen-share-button"
-        aria-label={screenShareOn ? "Stop screen share" : "Share screen"}
-      >
-        <Icon name={screenShareOn ? "stop_screen_share" : "screen_share"} />
       </button>
       <button
         onClick={onToggleChat}

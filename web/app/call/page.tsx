@@ -49,7 +49,7 @@ export default function CallPage() {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [micOn, setMicOn] = useState(true);
   const [cameraOn, setCameraOn] = useState(false);
-  const [screenShareOn, setScreenShareOn] = useState(false);
+  const [remoteHasVideo, setRemoteHasVideo] = useState(false);
   const [showCaptions, setShowCaptions] = useState(true);
   const [showTranslation, setShowTranslation] = useState(true);
   const [showLanguageModal, setShowLanguageModal] = useState(false);
@@ -99,6 +99,16 @@ export default function CallPage() {
 
     pc.ontrack = (event) => {
       setRemoteStream(event.streams[0] ?? null);
+      if (event.track.kind === "video") {
+        setRemoteHasVideo(!event.track.muted);
+        // A remote track stopping via renegotiation fires "mute" (readyState
+        // stays "live", it just stops receiving media) — not "ended", which
+        // only fires if the transceiver itself is stopped. Without reacting
+        // to this, the <video> element just freezes on the last frame
+        // instead of clearing, since browsers don't blank it on their own.
+        event.track.addEventListener("mute", () => setRemoteHasVideo(false));
+        event.track.addEventListener("unmute", () => setRemoteHasVideo(true));
+      }
     };
 
     pc.onconnectionstatechange = () => {
@@ -121,8 +131,8 @@ export default function CallPage() {
 
   // Creates and sends a fresh offer over the existing connection. Used both
   // for the initial handshake and whenever local tracks change later (e.g.
-  // the camera or screen-share is switched on/off), since adding/removing a
-  // track requires renegotiating.
+  // the camera is switched on/off), since adding/removing a track requires
+  // renegotiating.
   const renegotiate = useCallback(async () => {
     const pc = pcRef.current;
     if (!pc || pc.signalingState !== "stable") return;
@@ -132,10 +142,8 @@ export default function CallPage() {
     socket.emit("offer", { roomId: ROOM_ID, data: offer });
   }, []);
 
-  // Swaps whatever video track is currently being sent (camera or screen
-  // share) for a different one, or removes it entirely (pass null). Shared by
-  // the camera toggle and screen-share toggle so both go through the same,
-  // already-proven add/remove-and-renegotiate path.
+  // Adds or removes the local video track (pass null to remove) and
+  // renegotiates so the peer sees the change.
   const setVideoTrack = useCallback(
     async (newTrack: MediaStreamTrack | null) => {
       const stream = localStreamRef.current;
@@ -272,6 +280,7 @@ export default function CallPage() {
 
       socket.on("peer-left", () => {
         setRemoteStream(null);
+        setRemoteHasVideo(false);
         setPeerCaption(null);
         setStatus("waiting-for-peer");
         pcRef.current?.close();
@@ -334,32 +343,8 @@ export default function CallPage() {
       const camStream = await navigator.mediaDevices.getUserMedia({ video: true });
       await setVideoTrack(camStream.getVideoTracks()[0]);
       setCameraOn(true);
-      setScreenShareOn(false);
     } catch {
       // Camera permission denied or unavailable — stay in audio-only mode.
-    }
-  };
-
-  const toggleScreenShare = async () => {
-    if (screenShareOn) {
-      await setVideoTrack(null);
-      setScreenShareOn(false);
-      return;
-    }
-
-    try {
-      const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-      const screenTrack = displayStream.getVideoTracks()[0];
-      // Fires when the user stops sharing via the browser's own UI, not ours.
-      screenTrack.onended = () => {
-        void setVideoTrack(null);
-        setScreenShareOn(false);
-      };
-      await setVideoTrack(screenTrack);
-      setScreenShareOn(true);
-      setCameraOn(false);
-    } catch {
-      // Screen-share permission denied or cancelled — stay as-is.
     }
   };
 
@@ -425,8 +410,19 @@ export default function CallPage() {
       )}
 
       <div className={`video-stage${isSolo ? " solo" : ""}`}>
-        {remoteStream && <VideoTile stream={remoteStream} label="Peer" className="video-remote" />}
-        <VideoTile stream={localStream} muted label="You" className="video-local" />
+        {remoteStream && (
+          <VideoTile
+            stream={remoteHasVideo ? remoteStream : null}
+            label="Peer"
+            className="video-remote"
+          />
+        )}
+        <VideoTile
+          stream={cameraOn ? localStream : null}
+          muted
+          label="You"
+          className="video-local"
+        />
       </div>
 
       {peerCaption && (
@@ -442,13 +438,11 @@ export default function CallPage() {
         micOn={micOn}
         cameraOn={cameraOn}
         captionsOn={showCaptions}
-        screenShareOn={screenShareOn}
         chatOpen={chatOpen}
         hasUnreadChat={hasUnreadChat}
         onToggleMic={toggleMic}
         onToggleCamera={toggleCamera}
         onToggleCaptions={() => setShowCaptions((v) => !v)}
-        onToggleScreenShare={toggleScreenShare}
         onToggleChat={() => setChatOpen((v) => !v)}
         onEndCall={endCall}
       />

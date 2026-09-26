@@ -158,14 +158,3 @@ body {
     border-left: 1px solid #2a2a2a;
   }
 }
-
-/* Screen share is desktop-only. */
-.screen-share-button {
-  display: none;
-}
-
-@media (min-width: 768px) {
-  .screen-share-button {
-    display: flex;
-  }
-}
