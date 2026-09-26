@@ -8,9 +8,21 @@ interface VideoTileProps {
   label?: string;
   className?: string;
   style?: React.CSSProperties;
+  // Visually hides the video picture (audio keeps playing) — used to blank
+  // a frozen last frame when there's no active video track, without ever
+  // detaching the stream itself (detaching it would kill the audio too,
+  // since both tracks live on the same MediaStream/<video> element).
+  showVideo?: boolean;
 }
 
-export function VideoTile({ stream, muted, label, className, style }: VideoTileProps) {
+export function VideoTile({
+  stream,
+  muted,
+  label,
+  className,
+  style,
+  showVideo = true,
+}: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
@@ -32,6 +44,7 @@ export function VideoTile({ stream, muted, label, className, style }: VideoTileP
           objectFit: "cover",
           background: "#1a1a1a",
           borderRadius: "12px",
+          visibility: showVideo ? "visible" : "hidden",
         }}
       />
       {label && (

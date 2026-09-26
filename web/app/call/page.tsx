@@ -70,6 +70,13 @@ export default function CallPage() {
   const connectedAtRef = useRef<number | null>(null);
   const pipelineBannerTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chatOpenRef = useRef(false);
+  // "Perfect negotiation" roles, to resolve glare when both sides renegotiate
+  // at once (e.g. both toggle their camera around the same time). The first
+  // joiner is impolite (wins collisions, ignores the other's colliding
+  // offer); the second joiner is polite (yields — rolls back its own offer
+  // and accepts theirs instead). Set once from the initial room-size ack.
+  const isPoliteRef = useRef(false);
+  const makingOfferRef = useRef(false);
 
   useEffect(() => {
     chatOpenRef.current = chatOpen;
@@ -135,11 +142,19 @@ export default function CallPage() {
   // renegotiating.
   const renegotiate = useCallback(async () => {
     const pc = pcRef.current;
-    if (!pc || pc.signalingState !== "stable") return;
-    const socket = getSocket();
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    socket.emit("offer", { roomId: ROOM_ID, data: offer });
+    if (!pc) return;
+    try {
+      makingOfferRef.current = true;
+      const offer = await pc.createOffer();
+      // The peer connection's state can shift while createOffer() is
+      // in-flight (e.g. an incoming offer just landed) — bail rather than
+      // send a now-stale offer.
+      if (pc.signalingState !== "stable") return;
+      await pc.setLocalDescription(offer);
+      getSocket().emit("offer", { roomId: ROOM_ID, data: offer });
+    } finally {
+      makingOfferRef.current = false;
+    }
   }, []);
 
   // Adds or removes the local video track (pass null to remove) and
@@ -229,7 +244,8 @@ export default function CallPage() {
 
       socket.on("room-full", () => setStatus("room-full"));
 
-      socket.on("joined-room", ({ peerLanguage }: JoinedRoomEvent) => {
+      socket.on("joined-room", ({ roomSize, peerLanguage }: JoinedRoomEvent) => {
+        isPoliteRef.current = roomSize === 2;
         setPeerSpokenAtJoin(peerLanguage?.spoken ?? null);
         setShowLanguageModal(true);
       });
@@ -256,6 +272,16 @@ export default function CallPage() {
         // event on an already-connected call — only show "connecting" for
         // the genuine initial handshake.
         if (pc.connectionState !== "connected") setStatus("connecting");
+
+        // Glare: both sides tried to renegotiate at once. The impolite peer
+        // ignores the incoming offer (its own will win); the polite peer
+        // rolls back its own in-flight offer and accepts theirs instead.
+        const offerCollision = makingOfferRef.current || pc.signalingState !== "stable";
+        if (offerCollision && !isPoliteRef.current) return;
+
+        if (offerCollision) {
+          await pc.setLocalDescription({ type: "rollback" });
+        }
         await pc.setRemoteDescription(new RTCSessionDescription(offer));
         await flushPendingIceCandidates(pc);
         const answer = await pc.createAnswer();
@@ -265,6 +291,10 @@ export default function CallPage() {
 
       socket.on("answer", async (answer: RTCSessionDescriptionInit) => {
         const pc = ensurePeerConnection();
+        // A stale answer can arrive after a rollback (we ignored/rolled back
+        // the offer it was replying to) — only apply it if we're actually
+        // still waiting on one.
+        if (pc.signalingState !== "have-local-offer") return;
         await pc.setRemoteDescription(new RTCSessionDescription(answer));
         await flushPendingIceCandidates(pc);
       });
@@ -412,13 +442,15 @@ export default function CallPage() {
       <div className={`video-stage${isSolo ? " solo" : ""}`}>
         {remoteStream && (
           <VideoTile
-            stream={remoteHasVideo ? remoteStream : null}
+            stream={remoteStream}
+            showVideo={remoteHasVideo}
             label="Peer"
             className="video-remote"
           />
         )}
         <VideoTile
-          stream={cameraOn ? localStream : null}
+          stream={localStream}
+          showVideo={cameraOn}
           muted
           label="You"
           className="video-local"
