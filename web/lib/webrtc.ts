@@ -8,4 +8,5 @@ const ICE_SERVERS: RTCIceServer[] = [
 
 export function createPeerConnection(): RTCPeerConnection {
   return new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  
 }
