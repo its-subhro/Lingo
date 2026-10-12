@@ -10,7 +10,7 @@ import { ErrorBanner } from "@/components/ErrorBanner";
 import { LanguageSetupModal, type LanguagePrefs } from "@/components/LanguageSetupModal";
 import { ChatPanel, type ChatMessage } from "@/components/ChatPanel";
 import { getSocket, disconnectSocket } from "@/lib/socket";
-import { createPeerConnection, ROOM_ID } from "@/lib/webrtc";
+import { capVideoIfRelayed, createPeerConnection, loadIceServers, ROOM_ID } from "@/lib/webrtc";
 import { startAudioCapture, type AudioCapture } from "@/lib/audioCapture";
 
 interface JoinedRoomEvent {
@@ -92,6 +92,9 @@ export default function CallPage() {
     );
   }, []);
 
+  // renegotiate is declared below ensurePeerConnection, so reach it via a ref.
+  const renegotiateRef = useRef<(() => Promise<void>) | null>(null);
+
   const ensurePeerConnection = useCallback(() => {
     if (pcRef.current) return pcRef.current;
 
@@ -118,13 +121,33 @@ export default function CallPage() {
       }
     };
 
+    // Re-check after every renegotiation too, since turning the camera on
+    // creates a new video sender that starts uncapped.
+    pc.onsignalingstatechange = () => {
+      if (pc.signalingState === "stable" && pc.connectionState === "connected") {
+        capVideoIfRelayed(pc).catch(() => {});
+      }
+    };
+
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "connected") {
+        capVideoIfRelayed(pc).catch(() => {});
         setStatus("connected");
         setConnectionBanner(null);
         if (connectedAtRef.current === null) connectedAtRef.current = Date.now();
       } else if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
         setConnectionBanner("Connection interrupted — trying to reconnect…");
+        // "disconnected" often heals itself, so give it a few seconds before
+        // forcing an ICE restart. Only the impolite side restarts, to avoid
+        // both peers sending competing offers.
+        if (!isPoliteRef.current) {
+          const delay = pc.connectionState === "failed" ? 0 : 4000;
+          setTimeout(() => {
+            if (pcRef.current !== pc || pc.connectionState === "connected") return;
+            pc.restartIce();
+            renegotiateRef.current?.().catch(() => {});
+          }, delay);
+        }
       }
     };
 
@@ -156,6 +179,7 @@ export default function CallPage() {
       makingOfferRef.current = false;
     }
   }, []);
+  renegotiateRef.current = renegotiate;
 
   // Adds or removes the local video track (pass null to remove) and
   // renegotiates so the peer sees the change.
@@ -216,6 +240,9 @@ export default function CallPage() {
       localStreamRef.current = stream;
       setLocalStream(stream);
       setStatus("waiting-for-peer");
+
+      await loadIceServers();
+      if (cancelled) return;
 
       const socket = getSocket();
       socket.connect();
