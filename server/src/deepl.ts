@@ -1,5 +1,5 @@
 import * as deepl from "deepl-node";
-import { toDeeplSourceCode, toDeeplTargetCode } from "./languages.js";
+import { toDeeplTargetCode } from "./languages.js";
 
 if (!process.env.DEEPL_API_KEY) {
   console.warn("DEEPL_API_KEY is not set — translation will not work.");
@@ -7,17 +7,14 @@ if (!process.env.DEEPL_API_KEY) {
 
 const client = new deepl.DeepLClient(process.env.DEEPL_API_KEY ?? "");
 
-// spokenCode/targetCode are our own simple language codes (e.g. "en"), mapped
-// to DeepL's specific source/target codes internally.
-export async function translateText(
-  text: string,
-  targetCode: string,
-  spokenCode?: string,
-): Promise<string> {
+// targetCode is our own simple language code (e.g. "en"), mapped to DeepL's
+// target code internally. The source language is left to DeepL to detect, so
+// speech in any supported language translates correctly even if it differs
+// from what the speaker declared at setup.
+export async function translateText(text: string, targetCode: string): Promise<string> {
   const target = toDeeplTargetCode(targetCode);
   if (!target) throw new Error(`Unknown target language code: ${targetCode}`);
 
-  const source = toDeeplSourceCode(spokenCode) ?? null;
-  const result = await client.translateText(text, source, target);
+  const result = await client.translateText(text, null, target);
   return result.text;
 }

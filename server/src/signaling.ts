@@ -121,12 +121,10 @@ export function registerSignalingHandlers(io: Server, socket: Socket): void {
     if (!peerId) return;
 
     const peerPrefs = languagePrefs.get(peerId);
-    const myPrefs = languagePrefs.get(socket.id);
-
     let translated = text;
     if (peerPrefs) {
       try {
-        translated = await translateText(text, peerPrefs.translation, myPrefs?.spoken);
+        translated = await translateText(text, peerPrefs.translation);
       } catch (error) {
         console.error(`DeepL translation failed for chat message from ${socket.id}:`, error);
         socket.emit("pipeline-error", { message: "Message translation unavailable — sent as-is." });
@@ -171,10 +169,8 @@ async function forwardTranslatedTranscript(
   const peerPrefs = languagePrefs.get(peerId);
   if (!peerPrefs) return;
 
-  const myPrefs = languagePrefs.get(socket.id);
-
   try {
-    const translated = await translateText(text, peerPrefs.translation, myPrefs?.spoken);
+    const translated = await translateText(text, peerPrefs.translation);
     io.to(peerId).emit("peer-transcript", { original: text, translated });
   } catch (error) {
     console.error(`DeepL translation failed for socket ${socket.id}:`, error);

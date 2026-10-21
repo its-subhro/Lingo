@@ -1,4 +1,4 @@
-import type { SourceLanguageCode, TargetLanguageCode } from "deepl-node";
+import type { TargetLanguageCode } from "deepl-node";
 
 export interface LanguageOption {
   code: string;
@@ -8,21 +8,16 @@ export interface LanguageOption {
   deeplTargetCode: TargetLanguageCode;
 }
 
-// The active language pair. Change these two entries to support a different
-// pair — nothing else in the app hardcodes English/Italian.
+// The supported languages. Any two can be paired in a call — nothing else in
+// the app hardcodes specific languages.
 //
 // Kept in sync by hand with web/lib/languages.ts, since the frontend and this
 // server are separate deployables with no shared package.
 export const LANGUAGE_OPTIONS: LanguageOption[] = [
   { code: "en", label: "English", deeplTargetCode: "en-US" },
   { code: "it", label: "Italian", deeplTargetCode: "it" },
+  { code: "ru", label: "Russian", deeplTargetCode: "ru" },
 ];
-
-export function toDeeplSourceCode(code: string | undefined): SourceLanguageCode | undefined {
-  return LANGUAGE_OPTIONS.find((lang) => lang.code === code)?.code as
-    | SourceLanguageCode
-    | undefined;
-}
 
 export function toDeeplTargetCode(code: string): TargetLanguageCode | undefined {
   return LANGUAGE_OPTIONS.find((lang) => lang.code === code)?.deeplTargetCode;
