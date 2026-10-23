@@ -10,7 +10,7 @@ const CORS_ORIGIN = process.env.CORS_ORIGIN ?? "http://localhost:3000";
 
 const app = express();
 app.use(cors({ origin: CORS_ORIGIN }));
-// Liveness check used for deploy health monitoring.
+// Simple liveness check for deploy health monitoring.
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
 // Hands the browser TURN credentials from Metered. The API key stays on the
