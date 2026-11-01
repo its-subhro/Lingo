@@ -1,6 +1,6 @@
 import type { Server, Socket } from "socket.io";
 import { openDeepgramSession, type DeepgramSession } from "./deepgram.js";
-import { translateText } from "./deepl.js";
+import { translateText } from "./translate.js";
 
 const MAX_PEERS_PER_ROOM = 2;
 
@@ -124,9 +124,13 @@ export function registerSignalingHandlers(io: Server, socket: Socket): void {
     let translated = text;
     if (peerPrefs) {
       try {
-        translated = await translateText(text, peerPrefs.translation);
+        translated = await translateText(
+          text,
+          languagePrefs.get(socket.id)?.spoken ?? "",
+          peerPrefs.translation,
+        );
       } catch (error) {
-        console.error(`DeepL translation failed for chat message from ${socket.id}:`, error);
+        console.error(`Translation failed for chat message from ${socket.id}:`, error);
         socket.emit("pipeline-error", { message: "Message translation unavailable — sent as-is." });
       }
     }
@@ -170,10 +174,16 @@ async function forwardTranslatedTranscript(
   if (!peerPrefs) return;
 
   try {
-    const translated = await translateText(text, peerPrefs.translation);
+    const translated = await translateText(
+      text,
+      languagePrefs.get(socket.id)?.spoken ?? "",
+      peerPrefs.translation,
+    );
     io.to(peerId).emit("peer-transcript", { original: text, translated });
   } catch (error) {
-    console.error(`DeepL translation failed for socket ${socket.id}:`, error);
+    console.error(`Translation failed for socket ${socket.id}:`, error);
+    // Both providers failed: still show what was said, untranslated.
+    io.to(peerId).emit("peer-transcript", { original: text, translated: text });
     socket.emit("pipeline-error", { message: "Translation temporarily unavailable." });
   }
 }

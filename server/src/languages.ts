@@ -1,11 +1,6 @@
-import type { TargetLanguageCode } from "deepl-node";
-
 export interface LanguageOption {
   code: string;
   label: string;
-  // DeepL requires a regional variant for some target languages (e.g. "en-US")
-  // even though the plain code works fine as a *source* language.
-  deeplTargetCode: TargetLanguageCode;
 }
 
 // The supported languages. Any two can be paired in a call — nothing else in
@@ -14,11 +9,15 @@ export interface LanguageOption {
 // Kept in sync by hand with web/lib/languages.ts, since the frontend and this
 // server are separate deployables with no shared package.
 export const LANGUAGE_OPTIONS: LanguageOption[] = [
-  { code: "en", label: "English", deeplTargetCode: "en-US" },
-  { code: "it", label: "Italian", deeplTargetCode: "it" },
-  { code: "ru", label: "Russian", deeplTargetCode: "ru" },
+  { code: "en", label: "English" },
+  { code: "it", label: "Italian" },
+  { code: "ru", label: "Russian" },
 ];
 
-export function toDeeplTargetCode(code: string): TargetLanguageCode | undefined {
-  return LANGUAGE_OPTIONS.find((lang) => lang.code === code)?.deeplTargetCode;
+export function getLanguageLabel(code: string): string | undefined {
+  return LANGUAGE_OPTIONS.find((lang) => lang.code === code)?.label;
+}
+
+export function isSupportedLanguage(code: string): boolean {
+  return LANGUAGE_OPTIONS.some((lang) => lang.code === code);
 }
