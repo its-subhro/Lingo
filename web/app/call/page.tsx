@@ -77,6 +77,37 @@ export default function CallPage() {
   // and accepts theirs instead). Set once from the initial room-size ack.
   const isPoliteRef = useRef(false);
   const makingOfferRef = useRef(false);
+  // True while an incoming offer/answer is being applied. ICE candidates that
+  // arrive in that window must be queued: during an ICE restart the *old*
+  // remoteDescription still exists, so applying them immediately would be
+  // rejected (wrong ufrag) and lost.
+  const applyingRemoteRef = useRef(false);
+  const myLanguageRef = useRef<LanguagePrefs | null>(null);
+  const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearRecoveryTimers = useCallback(() => {
+    if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+    if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+    bannerTimerRef.current = null;
+    restartTimerRef.current = null;
+  }, []);
+
+  // Tears down the current peer connection and all per-connection state, so
+  // the next offer starts from a clean slate (used on peer-left and when our
+  // own signaling socket reconnects and re-joins the room).
+  const resetPeerConnection = useCallback(() => {
+    clearRecoveryTimers();
+    pcRef.current?.close();
+    pcRef.current = null;
+    pendingIceCandidatesRef.current = [];
+    makingOfferRef.current = false;
+    applyingRemoteRef.current = false;
+    setRemoteStream(null);
+    setRemoteHasVideo(false);
+    setPeerCaption(null);
+    setConnectionBanner(null);
+  }, [clearRecoveryTimers]);
 
   useEffect(() => {
     chatOpenRef.current = chatOpen;
@@ -129,25 +160,44 @@ export default function CallPage() {
       }
     };
 
+    // Keeps trying an ICE restart every 8s until the connection recovers.
+    // Only the impolite side restarts, to avoid competing offers; the role is
+    // read at fire time since it's assigned per peer connection.
+    const attemptIceRestart = () => {
+      if (pcRef.current !== pc) return;
+      if (pc.connectionState === "connected" || pc.connectionState === "closed") return;
+      if (!isPoliteRef.current) {
+        pc.restartIce();
+        renegotiateRef.current?.().catch(() => {});
+      }
+      restartTimerRef.current = setTimeout(attemptIceRestart, 8000);
+    };
+
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "connected") {
+      if (pcRef.current !== pc) return;
+      const state = pc.connectionState;
+      if (state === "connected") {
+        clearRecoveryTimers();
         capVideoIfRelayed(pc).catch(() => {});
         setStatus("connected");
         setConnectionBanner(null);
         if (connectedAtRef.current === null) connectedAtRef.current = Date.now();
-      } else if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
-        setConnectionBanner("Connection interrupted — trying to reconnect…");
-        // "disconnected" often heals itself, so give it a few seconds before
-        // forcing an ICE restart. Only the impolite side restarts, to avoid
-        // both peers sending competing offers.
-        if (!isPoliteRef.current) {
-          const delay = pc.connectionState === "failed" ? 0 : 4000;
-          setTimeout(() => {
-            if (pcRef.current !== pc || pc.connectionState === "connected") return;
-            pc.restartIce();
-            renegotiateRef.current?.().catch(() => {});
-          }, delay);
+      } else if (state === "disconnected" || state === "failed") {
+        const message = "Connection interrupted — trying to reconnect…";
+        // "disconnected" often heals itself within seconds, so don't flash the
+        // banner (or force a restart) immediately; "failed" is definitive.
+        if (state === "failed") {
+          setConnectionBanner(message);
+        } else if (!bannerTimerRef.current) {
+          bannerTimerRef.current = setTimeout(() => {
+            bannerTimerRef.current = null;
+            if (pcRef.current === pc && pc.connectionState !== "connected") {
+              setConnectionBanner(message);
+            }
+          }, 3000);
         }
+        if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = setTimeout(attemptIceRestart, state === "failed" ? 0 : 4000);
       }
     };
 
@@ -157,7 +207,7 @@ export default function CallPage() {
 
     pcRef.current = pc;
     return pc;
-  }, []);
+  }, [clearRecoveryTimers]);
 
   // Creates and sends a fresh offer over the existing connection. Used both
   // for the initial handshake and whenever local tracks change later (e.g.
@@ -210,12 +260,21 @@ export default function CallPage() {
 
   useEffect(() => {
     let cancelled = false;
+    // Set when our socket reconnected and we're re-joining the room.
+    let rejoining = false;
+    let rejoinRetries = 0;
 
+    // Drains the queue (including candidates that arrive mid-drain). One bad
+    // candidate must not abort the offer/answer handler that called this.
     async function flushPendingIceCandidates(pc: RTCPeerConnection) {
-      const queued = pendingIceCandidatesRef.current;
-      pendingIceCandidatesRef.current = [];
-      for (const candidate of queued) {
-        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      const queue = pendingIceCandidatesRef.current;
+      while (queue.length > 0) {
+        const candidate = queue.shift()!;
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        } catch (err) {
+          console.warn("Failed to add queued ICE candidate:", err);
+        }
       }
     }
 
@@ -247,7 +306,22 @@ export default function CallPage() {
       const socket = getSocket();
       socket.connect();
 
-      socket.on("connect", () => setConnectionBanner(null));
+      // On every (re)connect the server sees a brand-new socket: it has no
+      // room membership, no transcription session and no language prefs for
+      // us, and the peer was told we left. So redo all of that here.
+      let hasConnectedBefore = false;
+      socket.on("connect", () => {
+        setConnectionBanner(null);
+        if (hasConnectedBefore) {
+          rejoining = true;
+          resetPeerConnection();
+          setStatus("waiting-for-peer");
+        }
+        hasConnectedBefore = true;
+        socket.emit("start-transcription");
+        if (myLanguageRef.current) socket.emit("set-language", myLanguageRef.current);
+        socket.emit("join-room", { roomId: ROOM_ID });
+      });
       socket.on("disconnect", () =>
         setConnectionBanner("Lost connection to server — trying to reconnect…"),
       );
@@ -258,8 +332,8 @@ export default function CallPage() {
       socket.on("pipeline-error", ({ message }: PipelineErrorEvent) => showPipelineError(message));
 
       // Transcription runs off your own mic independent of the WebRTC call
-      // connection — no need to wait for a peer to join.
-      socket.emit("start-transcription");
+      // connection — no need to wait for a peer to join. (Started from the
+      // "connect" handler above; only the mic capture is set up here.)
       const capture = await startAudioCapture(stream, (pcm) => {
         socket.emit("audio-chunk", pcm);
       });
@@ -269,12 +343,31 @@ export default function CallPage() {
         audioCaptureRef.current = capture;
       }
 
-      socket.on("room-full", () => setStatus("room-full"));
+      socket.on("room-full", () => {
+        // After a reconnect the server may not have noticed our old socket
+        // is gone yet (it can take up to ~45s), so it still counts as a
+        // member. Retry for a while instead of declaring the room full.
+        if (rejoining && rejoinRetries < 15) {
+          rejoinRetries++;
+          setTimeout(() => {
+            if (!cancelled) socket.emit("join-room", { roomId: ROOM_ID });
+          }, 3000);
+          return;
+        }
+        setStatus("room-full");
+      });
 
       socket.on("joined-room", ({ roomSize, peerLanguage }: JoinedRoomEvent) => {
+        rejoining = false;
+        rejoinRetries = 0;
+        // Roles are per peer connection: whoever joins an occupied room is
+        // polite; the existing member becomes impolite in "peer-joined".
+        // (Set from the current room state each time, never left stale.)
         isPoliteRef.current = roomSize === 2;
         setPeerSpokenAtJoin(peerLanguage?.spoken ?? null);
-        setShowLanguageModal(true);
+        // Already picked a language earlier in this call (we just
+        // reconnected)? Don't ask again.
+        if (!myLanguageRef.current) setShowLanguageModal(true);
       });
 
       socket.on("peer-transcript", (event: PeerTranscriptEvent) => setPeerCaption(event));
@@ -288,6 +381,10 @@ export default function CallPage() {
       });
 
       socket.on("peer-joined", async () => {
+        // A (re)joining peer always starts a fresh connection. Drop any stale
+        // one (e.g. we missed a peer-left) and take the impolite role.
+        resetPeerConnection();
+        isPoliteRef.current = false;
         setStatus("connecting");
         ensurePeerConnection();
         await renegotiate();
@@ -306,11 +403,16 @@ export default function CallPage() {
         const offerCollision = makingOfferRef.current || pc.signalingState !== "stable";
         if (offerCollision && !isPoliteRef.current) return;
 
-        if (offerCollision) {
-          await pc.setLocalDescription({ type: "rollback" });
+        applyingRemoteRef.current = true;
+        try {
+          if (offerCollision) {
+            await pc.setLocalDescription({ type: "rollback" });
+          }
+          await pc.setRemoteDescription(new RTCSessionDescription(offer));
+          await flushPendingIceCandidates(pc);
+        } finally {
+          applyingRemoteRef.current = false;
         }
-        await pc.setRemoteDescription(new RTCSessionDescription(offer));
-        await flushPendingIceCandidates(pc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         socket.emit("answer", { roomId: ROOM_ID, data: answer });
@@ -322,29 +424,34 @@ export default function CallPage() {
         // the offer it was replying to) — only apply it if we're actually
         // still waiting on one.
         if (pc.signalingState !== "have-local-offer") return;
-        await pc.setRemoteDescription(new RTCSessionDescription(answer));
-        await flushPendingIceCandidates(pc);
+        applyingRemoteRef.current = true;
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(answer));
+          await flushPendingIceCandidates(pc);
+        } finally {
+          applyingRemoteRef.current = false;
+        }
       });
 
       socket.on("ice-candidate", async (candidate: RTCIceCandidateInit) => {
         const pc = pcRef.current;
-        if (pc?.remoteDescription) {
-          await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        if (pc?.remoteDescription && !applyingRemoteRef.current) {
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(candidate));
+          } catch (err) {
+            console.warn("Failed to add ICE candidate:", err);
+          }
         } else {
           pendingIceCandidatesRef.current.push(candidate);
         }
       });
 
       socket.on("peer-left", () => {
-        setRemoteStream(null);
-        setRemoteHasVideo(false);
-        setPeerCaption(null);
+        resetPeerConnection();
         setStatus("waiting-for-peer");
-        pcRef.current?.close();
-        pcRef.current = null;
       });
 
-      socket.emit("join-room", { roomId: ROOM_ID });
+      // join-room itself is emitted from the "connect" handler above.
     }
 
     init();
@@ -373,6 +480,7 @@ export default function CallPage() {
       socket.off("joined-room");
       socket.off("peer-transcript");
       socket.off("chat-message");
+      clearRecoveryTimers();
       pcRef.current?.close();
       pcRef.current = null;
       audioCaptureRef.current?.stop();
@@ -380,7 +488,13 @@ export default function CallPage() {
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
       disconnectSocket();
     };
-  }, [ensurePeerConnection, renegotiate, showPipelineError]);
+  }, [
+    ensurePeerConnection,
+    renegotiate,
+    showPipelineError,
+    resetPeerConnection,
+    clearRecoveryTimers,
+  ]);
 
   const toggleMic = () => {
     localStreamRef.current?.getAudioTracks().forEach((t) => {
@@ -412,6 +526,7 @@ export default function CallPage() {
 
   const handleLanguageSubmit = (prefs: LanguagePrefs) => {
     setMyLanguage(prefs);
+    myLanguageRef.current = prefs;
     setShowLanguageModal(false);
     getSocket().emit("set-language", prefs);
   };
