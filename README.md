@@ -37,7 +37,7 @@ Open `http://localhost:3000` in two separate browser tabs (or one normal + one i
 
 ## Phases
 
-- **Phase 1**: WebRTC 1:1 video/audio call via Socket.io signaling. ✅
+- **Phase 1**: 1:1 video/audio call through LiveKit Cloud (Socket.io for matching, captions and chat). ✅
 - **Phase 2**: Live speech-to-text via Deepgram (own transcript was dev-only, since replaced by the caption card). ✅
 - **Phase 3**: Cross-translate finalized transcripts via NVIDIA Riva Translate, shown as two-line caption cards on the other person's screen. ✅
 - **Phase 4**: Independent captions/translation toggles, responsive mobile/desktop UI, screen share, error handling. ✅

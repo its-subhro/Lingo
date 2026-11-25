@@ -1,4 +1,5 @@
 import type { Server, Socket } from "socket.io";
+import { AccessToken } from "livekit-server-sdk";
 import { openDeepgramSession, type DeepgramSession } from "./deepgram.js";
 import { translateText } from "./translate.js";
 
@@ -6,11 +7,6 @@ const MAX_PEERS_PER_ROOM = 2;
 
 interface JoinRoomPayload {
   roomId: string;
-}
-
-interface SignalPayload {
-  roomId: string;
-  data: unknown;
 }
 
 interface LanguagePrefs {
@@ -62,8 +58,7 @@ export function registerSignalingHandlers(io: Server, socket: Socket): void {
     const peerLanguage = peerId ? (languagePrefs.get(peerId) ?? null) : null;
     socket.emit("joined-room", { roomSize, peerLanguage });
 
-    // Tell the peer already in the room that someone new arrived, so they
-    // initiate the WebRTC offer.
+    // Tell the peer already in the room that someone new arrived.
     if (roomSize === MAX_PEERS_PER_ROOM) {
       socket.to(roomId).emit("peer-joined");
     }
@@ -74,16 +69,43 @@ export function registerSignalingHandlers(io: Server, socket: Socket): void {
     languagePrefs.set(socket.id, { spoken, translation });
   });
 
-  socket.on("offer", ({ roomId, data }: SignalPayload) => {
-    socket.to(roomId).emit("offer", data);
-  });
+  // Media no longer flows peer-to-peer: both users connect to LiveKit Cloud.
+  // The server only vouches for who may join which LiveKit room, by issuing a
+  // short-lived token — and only to a socket that is a member of that room
+  // here, so nobody can obtain a token for a call they weren't matched into.
+  socket.on("request-livekit-token", async ({ identity }: { identity?: string } = {}) => {
+    const roomId = socket.data.roomId as string | undefined;
+    if (!roomId || !rooms.get(roomId)?.has(socket.id)) return;
 
-  socket.on("answer", ({ roomId, data }: SignalPayload) => {
-    socket.to(roomId).emit("answer", data);
-  });
+    const { LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET } = process.env;
+    if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
+      console.error("LiveKit is not configured (LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET).");
+      socket.emit("livekit-error", { message: "Call service is not configured." });
+      return;
+    }
 
-  socket.on("ice-candidate", ({ roomId, data }: SignalPayload) => {
-    socket.to(roomId).emit("ice-candidate", data);
+    // A stable per-tab identity lets a re-join replace its own stale session
+    // in LiveKit instead of showing up as a second participant.
+    const participantId =
+      typeof identity === "string" && /^[\w-]{1,64}$/.test(identity) ? identity : socket.id;
+
+    try {
+      const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
+        identity: participantId,
+        ttl: "10m",
+      });
+      token.addGrant({
+        roomJoin: true,
+        room: roomId,
+        canPublish: true,
+        canSubscribe: true,
+        canPublishData: false,
+      });
+      socket.emit("livekit-token", { token: await token.toJwt(), url: LIVEKIT_URL });
+    } catch (error) {
+      console.error(`Failed to create LiveKit token for socket ${socket.id}:`, error);
+      socket.emit("livekit-error", { message: "Could not start the call connection." });
+    }
   });
 
   socket.on("start-transcription", async () => {

@@ -1,6 +1,6 @@
 // Captures raw PCM audio from a mic MediaStream for the server-side
-// transcription pipeline. Runs independently of the WebRTC call itself
-// (which sends its own, separately-encoded audio peer-to-peer) — this path
+// transcription pipeline. Runs independently of the LiveKit call itself
+// (which publishes its own, separately-encoded audio) — this path
 // only exists to feed audio to Deepgram via the server.
 
 const TARGET_SAMPLE_RATE = 16000; // must match the server's Deepgram config
