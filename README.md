@@ -18,7 +18,7 @@ npm install
 npm run dev
 ```
 
-Runs on `http://localhost:4000` by default. Add your Deepgram and NVIDIA keys to `server/.env` as `DEEPGRAM_API_KEY=...` and `NVIDIA_API_KEY=...` — both gitignored and never sent to the frontend.
+Runs on `http://localhost:4000` by default. Add your Deepgram, Groq and LiveKit keys to `server/.env` (see `server/.env.example`) — all gitignored and never sent to the frontend.
 
 ### 2. Frontend
 
@@ -39,6 +39,6 @@ Open `http://localhost:3000` in two separate browser tabs (or one normal + one i
 
 - **Phase 1**: 1:1 video/audio call through LiveKit Cloud (Socket.io for matching, captions and chat). ✅
 - **Phase 2**: Live speech-to-text via Deepgram (own transcript was dev-only, since replaced by the caption card). ✅
-- **Phase 3**: Cross-translate finalized transcripts via NVIDIA Riva Translate, shown as two-line caption cards on the other person's screen. ✅
+- **Phase 3**: Cross-translate finalized transcripts via Groq (gpt-oss-20b, then gpt-oss-120b, then Qwen as the last fallback), shown as two-line caption cards on the other person's screen. ✅
 - **Phase 4**: Independent captions/translation toggles, responsive mobile/desktop UI, screen share, error handling. ✅
 - **Text chat**: translated chat panel (chat icon in the controls), same translation/language-prefs pipeline as the captions — original + translated line for received messages, unread indicator when closed. ✅

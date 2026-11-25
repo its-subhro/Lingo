@@ -1,75 +1,64 @@
 import { getLanguageLabel, isSupportedLanguage } from "./languages.js";
 
-const NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
-const NVIDIA_MODEL = "nvidia/riva-translate-4b-instruct-v2";
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
-const GROQ_MODEL = "openai/gpt-oss-20b";
-const REQUEST_TIMEOUT_MS = 8_000;
-const PIVOT = "en";
 
-// After NVIDIA fails, go straight to Groq for this long before trying
-// NVIDIA again, so a rate limit or outage doesn't add a delay to every caption.
-const NVIDIA_COOLDOWN_MS = 30_000;
-let nvidiaSkipUntil = 0;
-
-if (!process.env.NVIDIA_API_KEY) {
-  console.warn("NVIDIA_API_KEY is not set — translation will fall back to Groq.");
+// Tried in this order. Groq counts each model's daily/per-minute allowance
+// separately, so when one is used up the next one still has its full budget.
+// Qwen is last: the two OpenAI models are the preferred translators.
+interface ModelConfig {
+  id: string;
+  // Only the OpenAI gpt-oss models take reasoning_effort; keep it low there so
+  // captions stay fast. Qwen replies without a reasoning step.
+  lowReasoning: boolean;
 }
+const MODELS: ModelConfig[] = [
+  { id: "openai/gpt-oss-20b", lowReasoning: true },
+  { id: "openai/gpt-oss-120b", lowReasoning: true },
+  { id: "qwen/qwen3.8-27b", lowReasoning: false },
+];
+
+// Captions are only useful if they arrive quickly, so a model that doesn't
+// answer in this long is treated as failed and the next one is tried.
+const REQUEST_TIMEOUT_MS = 4_000;
+
+// How long to skip a model after it fails, so one outage or rate limit doesn't
+// add a delay to every caption. A 429 uses Groq's own retry-after when given.
+const DEFAULT_RATE_LIMIT_SKIP_MS = 30_000;
+const ERROR_SKIP_MS = 15_000;
+
+const skipUntil = new Map<string, number>();
+
 if (!process.env.GROQ_API_KEY) {
-  console.warn("GROQ_API_KEY is not set — there is no translation fallback.");
+  console.warn("GROQ_API_KEY is not set — translation will not work.");
 }
 
-async function chatCompletion(url: string, apiKey: string | undefined, body: object): Promise<string> {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey ?? ""}`,
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} ${await response.text()}`);
+class GroqError extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+    readonly retryAfterMs?: number,
+  ) {
+    super(message);
   }
-
-  const data = (await response.json()) as {
-    choices?: { message?: { content?: string | null } }[];
-  };
-  const content = data.choices?.[0]?.message?.content?.trim();
-  if (!content) throw new Error("empty response");
-  return content;
 }
 
-// One Riva Translate call. The system message is the "<source>-<target>"
-// language pair; the user message is the text to translate.
-function nvidiaTranslate(text: string, source: string, target: string): Promise<string> {
-  return chatCompletion(NVIDIA_URL, process.env.NVIDIA_API_KEY, {
-    model: NVIDIA_MODEL,
-    messages: [
-      { role: "system", content: `${source}-${target}` },
-      { role: "user", content: text },
-    ],
-    temperature: 0,
-    max_tokens: 512,
-    stream: false,
-  });
+// retry-after is a number of seconds (Groq may send decimals).
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const seconds = Number(header);
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds * 1000) : undefined;
 }
 
-// Riva Translate works to/from English, so a pair with neither side English
-// (e.g. Italian -> Russian) is translated through English.
-async function nvidiaTranslatePair(text: string, source: string, target: string): Promise<string> {
-  if (source === PIVOT || target === PIVOT) return nvidiaTranslate(text, source, target);
-  const english = await nvidiaTranslate(text, source, PIVOT);
-  return nvidiaTranslate(english, PIVOT, target);
-}
-
-// Groq is a general chat model, so the language pair goes in a prompt, and
-// reasoning is kept low to keep captions fast. Any pair works directly.
-function groqTranslate(text: string, source: string, target: string): Promise<string> {
-  return chatCompletion(GROQ_URL, process.env.GROQ_API_KEY, {
-    model: GROQ_MODEL,
+// Groq is a general chat model, so the language pair goes in a prompt. Any
+// pair works directly, including ones with neither side English.
+async function groqTranslate(
+  model: ModelConfig,
+  text: string,
+  source: string,
+  target: string,
+): Promise<string> {
+  const body: Record<string, unknown> = {
+    model: model.id,
     messages: [
       {
         role: "system",
@@ -81,14 +70,47 @@ function groqTranslate(text: string, source: string, target: string): Promise<st
       { role: "user", content: text },
     ],
     temperature: 0,
-    reasoning_effort: "low",
     max_completion_tokens: 1024,
     stream: false,
+  };
+  if (model.lowReasoning) body.reasoning_effort = "low";
+
+  const response = await fetch(GROQ_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.GROQ_API_KEY ?? ""}`,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
+
+  if (!response.ok) {
+    throw new GroqError(
+      `HTTP ${response.status} ${(await response.text()).slice(0, 200)}`,
+      response.status,
+      parseRetryAfterMs(response.headers.get("retry-after")),
+    );
+  }
+
+  const data = (await response.json()) as {
+    choices?: { message?: { content?: string | null } }[];
+  };
+  const content = data.choices?.[0]?.message?.content?.trim();
+  if (!content) throw new Error("empty response");
+  return content;
+}
+
+// Models that are not cooling down, in order. If every one is cooling down,
+// still try the one that comes back soonest rather than fail outright.
+function modelsToTry(now: number): ModelConfig[] {
+  const available = MODELS.filter((m) => (skipUntil.get(m.id) ?? 0) <= now);
+  if (available.length > 0) return available;
+  return [[...MODELS].sort((a, b) => (skipUntil.get(a.id) ?? 0) - (skipUntil.get(b.id) ?? 0))[0]];
 }
 
 // sourceCode / targetCode are our own simple language codes (e.g. "en").
-// NVIDIA first, Groq if NVIDIA fails; throws only if both fail.
+// Tries each Groq model in turn; throws only if every one fails.
 export async function translateText(
   text: string,
   sourceCode: string,
@@ -98,14 +120,22 @@ export async function translateText(
   if (!isSupportedLanguage(targetCode)) throw new Error(`Unknown target language code: ${targetCode}`);
   if (sourceCode === targetCode) return text;
 
-  if (Date.now() >= nvidiaSkipUntil) {
+  let lastError: unknown;
+  for (const model of modelsToTry(Date.now())) {
     try {
-      return await nvidiaTranslatePair(text, sourceCode, targetCode);
+      return await groqTranslate(model, text, sourceCode, targetCode);
     } catch (error) {
-      nvidiaSkipUntil = Date.now() + NVIDIA_COOLDOWN_MS;
-      console.warn("NVIDIA translate failed, falling back to Groq:", error);
+      lastError = error;
+      const rateLimited = error instanceof GroqError && error.status === 429;
+      const skipMs = rateLimited
+        ? ((error as GroqError).retryAfterMs ?? DEFAULT_RATE_LIMIT_SKIP_MS)
+        : ERROR_SKIP_MS;
+      skipUntil.set(model.id, Date.now() + skipMs);
+      console.warn(
+        `Translate via ${model.id} failed (skipping it for ${Math.round(skipMs / 1000)}s):`,
+        error instanceof Error ? error.message : error,
+      );
     }
   }
-
-  return groqTranslate(text, sourceCode, targetCode);
+  throw lastError ?? new Error("no translation model available");
 }
